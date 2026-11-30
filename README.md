@@ -2,6 +2,10 @@
 
 Renders *Bad Apple!!* in Rust by simulating every video frame as a **coupled 2D Ising Boltzmann lattice** averaged over $N$ independent Monte Carlo ensembles per frame — accelerated via a pure-Rust **`wgpu` Vulkan/DX12/Metal compute shader** and a **256-bit SIMD CPU** fallback.
 
+![Bad Apple!! 2D Ising Boltzmann Preview (00:05 - 00:10)](assets/badapple_boltzmann4.gif)
+
+**Full Render ($N = 4$ ensembles, 480×360 @ 30fps):** [Watch on YouTube](https://youtu.be/lS44v1ciCcY)
+
 ## Physical Details
 
 ### 1. Lattice & Two-State Hamiltonian
