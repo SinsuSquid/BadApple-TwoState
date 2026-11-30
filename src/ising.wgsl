@@ -1,3 +1,9 @@
+const PROB_BITS: u32 = 8u;
+const PROB_LEVELS: u32 = 256u;
+const LUT_DEG3_OFFSET: u32 = 256u * 5u;
+const LUT_DEG2_OFFSET: u32 = 256u * (5u + 4u);
+const RNG_STRIDE: u32 = 0x9e3779b9u;
+
 struct Uniforms {
     width: u32,
     height: u32,
@@ -112,9 +118,9 @@ fn checkerboard_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         let q4 = q_lut[lut_base + 4u];
 
         var res = 0u;
-        for (var bit = 0u; bit < 8u; bit = bit + 1u) {
+        for (var bit = 0u; bit < PROB_BITS; bit = bit + 1u) {
             let r = triple32(rng_ctr);
-            rng_ctr = rng_ctr + 0x9e3779b9u;
+            rng_ctr = rng_ctr + RNG_STRIDE;
             let use_or = (m0 & bit_mask_u32(q0 >> bit))
                 | (m1 & bit_mask_u32(q1 >> bit))
                 | (m2 & bit_mask_u32(q2 >> bit))
@@ -126,11 +132,11 @@ fn checkerboard_step(@builtin(global_invocation_id) gid: vec3<u32>) {
                 res = (r & res) | (use_or & (r ^ res));
             }
         }
-        let p1 = (m0 & bit_mask_u32(u32(q0 >= 256u)))
-            | (m1 & bit_mask_u32(u32(q1 >= 256u)))
-            | (m2 & bit_mask_u32(u32(q2 >= 256u)))
-            | (m3 & bit_mask_u32(u32(q3 >= 256u)))
-            | (m4 & bit_mask_u32(u32(q4 >= 256u)));
+        let p1 = (m0 & bit_mask_u32(u32(q0 >= PROB_LEVELS)))
+            | (m1 & bit_mask_u32(u32(q1 >= PROB_LEVELS)))
+            | (m2 & bit_mask_u32(u32(q2 >= PROB_LEVELS)))
+            | (m3 & bit_mask_u32(u32(q3 >= PROB_LEVELS)))
+            | (m4 & bit_mask_u32(u32(q4 >= PROB_LEVELS)));
         spins[base + p_idx] = res | p1;
     } else {
         var nbrs = array<u32, 4>(0u, 0u, 0u, 0u);
@@ -160,7 +166,7 @@ fn checkerboard_step(@builtin(global_invocation_id) gid: vec3<u32>) {
             masks[0] = ~(carry | s);
             masks[1] = ~carry & s;
             masks[2] = carry;
-            lut_base = 2304u + pix * 3u;
+            lut_base = LUT_DEG2_OFFSET + pix * 3u;
         } else {
             let t = nbrs[0] ^ nbrs[1];
             let s = t ^ nbrs[2];
@@ -169,7 +175,7 @@ fn checkerboard_step(@builtin(global_invocation_id) gid: vec3<u32>) {
             masks[1] = ~carry & s;
             masks[2] = carry & ~s;
             masks[3] = carry & s;
-            lut_base = 1280u + pix * 4u;
+            lut_base = LUT_DEG3_OFFSET + pix * 4u;
         }
 
         let q0 = q_lut[lut_base];
@@ -178,9 +184,9 @@ fn checkerboard_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         let q3 = select(0u, q_lut[lut_base + 3u], count == 3u);
 
         var res = 0u;
-        for (var bit = 0u; bit < 8u; bit = bit + 1u) {
+        for (var bit = 0u; bit < PROB_BITS; bit = bit + 1u) {
             let r = triple32(rng_ctr);
-            rng_ctr = rng_ctr + 0x9e3779b9u;
+            rng_ctr = rng_ctr + RNG_STRIDE;
             let use_or = (masks[0] & bit_mask_u32(q0 >> bit))
                 | (masks[1] & bit_mask_u32(q1 >> bit))
                 | (masks[2] & bit_mask_u32(q2 >> bit))
@@ -191,10 +197,10 @@ fn checkerboard_step(@builtin(global_invocation_id) gid: vec3<u32>) {
                 res = (r & res) | (use_or & (r ^ res));
             }
         }
-        let p1 = (masks[0] & bit_mask_u32(u32(q0 >= 256u)))
-            | (masks[1] & bit_mask_u32(u32(q1 >= 256u)))
-            | (masks[2] & bit_mask_u32(u32(q2 >= 256u)))
-            | (masks[3] & bit_mask_u32(u32(q3 >= 256u)));
+        let p1 = (masks[0] & bit_mask_u32(u32(q0 >= PROB_LEVELS)))
+            | (masks[1] & bit_mask_u32(u32(q1 >= PROB_LEVELS)))
+            | (masks[2] & bit_mask_u32(u32(q2 >= PROB_LEVELS)))
+            | (masks[3] & bit_mask_u32(u32(q3 >= PROB_LEVELS)));
         spins[base + p_idx] = res | p1;
     }
 }

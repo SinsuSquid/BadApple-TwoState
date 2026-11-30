@@ -11,7 +11,7 @@ use clap::{Parser, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 
-use crate::gpu::GpuIsingEngine;
+use crate::gpu::{DEFAULT_GPU_MAX_BATCH, GpuIsingEngine};
 use crate::ising::{BoltzmannLut, IsingParams, IsingWorkspace, simulate_frame};
 use crate::video::{EncoderConfig, probe_video, read_frame_batch, spawn_decoder, spawn_encoder};
 
@@ -76,6 +76,10 @@ struct Cli {
     #[arg(long, default_value_t = 18)]
     crf: u8,
 
+    /// Target video bitrate for bitrate-controlled encoders like `libopenh264`
+    #[arg(long, default_value = "6M")]
+    bitrate: String,
+
     /// Video encoder (`auto`, `libx264`, `libopenh264`, `libsvtav1`, `mpeg4`)
     #[arg(long, default_value = "auto")]
     codec: String,
@@ -137,20 +141,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Cpu(BoltzmannLut),
     }
 
+    let gpu_batch_cap = cli.batch_size.min(DEFAULT_GPU_MAX_BATCH);
     let mut engine = match cli.backend {
         Backend::Cpu => Engine::Cpu(BoltzmannLut::from_params(&params)),
-        Backend::Gpu => Engine::Gpu(Box::new(
-            GpuIsingEngine::try_new(width, height, cli.batch_size.min(16), &params)
-                .map_err(|e| format!("GPU backend requested but unavailable: {e}"))?,
-        )),
-        Backend::Auto => match GpuIsingEngine::try_new(width, height, cli.batch_size.min(16), &params)
-        {
-            Ok(gpu) => Engine::Gpu(Box::new(gpu)),
-            Err(reason) => {
-                eprintln!("GPU unavailable ({reason}), falling back to CPU SIMD backend");
-                Engine::Cpu(BoltzmannLut::from_params(&params))
+        Backend::Gpu | Backend::Auto => {
+            match GpuIsingEngine::try_new(width, height, gpu_batch_cap, &params) {
+                Ok(gpu) => Engine::Gpu(Box::new(gpu)),
+                Err(reason) if cli.backend == Backend::Auto => {
+                    eprintln!("GPU unavailable ({reason}), falling back to CPU SIMD backend");
+                    Engine::Cpu(BoltzmannLut::from_params(&params))
+                }
+                Err(reason) => {
+                    return Err(format!("GPU backend requested but unavailable: {reason}").into());
+                }
             }
-        },
+        }
     };
 
     let effective_batch_size = match &engine {
@@ -214,6 +219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         out_height,
         fps: &info.fps,
         crf: cli.crf,
+        bitrate: &cli.bitrate,
         codec: &cli.codec,
     })?;
 

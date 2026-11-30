@@ -2,6 +2,8 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+const DEFAULT_FPS: &str = "30/1";
+
 #[derive(Clone, Debug)]
 pub struct VideoInfo {
     pub width: usize,
@@ -66,7 +68,7 @@ pub fn probe_video(path: &Path) -> io::Result<VideoInfo> {
         width: width.ok_or_else(|| io::Error::other("missing video width in ffprobe output"))?,
         height: height
             .ok_or_else(|| io::Error::other("missing video height in ffprobe output"))?,
-        fps: fps.unwrap_or_else(|| "30/1".to_string()),
+        fps: fps.unwrap_or_else(|| DEFAULT_FPS.to_string()),
         nb_frames,
         has_audio,
     })
@@ -108,6 +110,7 @@ pub struct EncoderConfig<'a> {
     pub out_height: usize,
     pub fps: &'a str,
     pub crf: u8,
+    pub bitrate: &'a str,
     pub codec: &'a str,
 }
 
@@ -158,7 +161,7 @@ pub fn spawn_encoder(cfg: &EncoderConfig<'_>) -> io::Result<(Child, ChildStdin)>
                 "-rc_mode",
                 "bitrate",
                 "-b:v",
-                "6M",
+                cfg.bitrate,
             ]);
         }
         "libsvtav1" => {

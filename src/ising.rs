@@ -29,6 +29,29 @@ pub struct IsingParams {
 /// Resolution of the stochastic binary probability decomposition (2^8 = 256 levels).
 const PROB_BITS: usize = 8;
 const PROB_LEVELS: usize = 1 << PROB_BITS;
+const EXP_CLAMP: f64 = 60.0;
+
+/// Computes exact Glauber / Heat-bath conditional Boltzmann probability `P(sigma_i = +1 | neighbors)`.
+pub(crate) fn boltzmann_prob_up(
+    pix: usize,
+    n_up: usize,
+    degree: usize,
+    beta: f64,
+    coupling: f64,
+    field_strength: f64,
+) -> f64 {
+    let intensity = pix as f64 / 255.0;
+    let h = field_strength * (2.0 * intensity - 1.0);
+    let m = 2.0 * (n_up as f64) - (degree as f64);
+    let exponent = -2.0 * beta * (coupling * m + h);
+    if exponent > EXP_CLAMP {
+        0.0
+    } else if exponent < -EXP_CLAMP {
+        1.0
+    } else {
+        1.0 / (1.0 + exponent.exp())
+    }
+}
 
 #[derive(Clone, Debug)]
 struct DegreeLut<const K: usize> {
@@ -40,26 +63,14 @@ struct DegreeLut<const K: usize> {
 
 impl<const K: usize> DegreeLut<K> {
     fn new(beta: f64, coupling: f64, field_strength: f64) -> Self {
-        let degree = (K - 1) as f64;
+        let degree = K - 1;
         let mut bit_masks = vec![[[0u64; K]; PROB_BITS]; 256];
         let mut p1_masks = vec![[0u64; K]; 256];
 
         for pix in 0..256 {
-            let intensity = pix as f64 / 255.0;
-            let h = field_strength * (2.0 * intensity - 1.0);
             for n_up in 0..K {
-                let m = 2.0 * (n_up as f64) - degree;
-                let exponent = -2.0 * beta * (coupling * m + h);
-                let p = if exponent > 60.0 {
-                    0.0
-                } else if exponent < -60.0 {
-                    1.0
-                } else {
-                    1.0 / (1.0 + exponent.exp())
-                };
-
-                let q = (p * PROB_LEVELS as f64).round() as usize;
-                let q = q.min(PROB_LEVELS);
+                let p = boltzmann_prob_up(pix, n_up, degree, beta, coupling, field_strength);
+                let q = ((p * PROB_LEVELS as f64).round() as usize).min(PROB_LEVELS);
                 if q == PROB_LEVELS {
                     p1_masks[pix][n_up] = !0u64;
                 } else {

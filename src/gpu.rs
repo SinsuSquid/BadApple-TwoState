@@ -3,10 +3,13 @@ use std::sync::mpsc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::ising::IsingParams;
+use crate::ising::{IsingParams, boltzmann_prob_up};
 
-const UNIFORM_STRIDE: usize = 256;
 const PROB_LEVELS: usize = 256;
+const ENSEMBLES_PER_WORD: usize = 32;
+const INIT_WORKGROUP_SIZE: u32 = 256;
+const GRID_WORKGROUP_SIZE: u32 = 16;
+pub const DEFAULT_GPU_MAX_BATCH: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -30,22 +33,19 @@ fn build_q_lut(params: &IsingParams) -> Vec<u32> {
     let mut lut = Vec::with_capacity(256 * (5 + 4 + 3));
 
     for k in [5usize, 4usize, 3usize] {
-        let degree = (k - 1) as f64;
+        let degree = k - 1;
         for pix in 0..256 {
-            let intensity = pix as f64 / 255.0;
-            let h = params.field_strength * (2.0 * intensity - 1.0);
             for n_up in 0..k {
-                let m = 2.0 * (n_up as f64) - degree;
-                let exponent = -2.0 * beta * (params.coupling * m + h);
-                let p = if exponent > 60.0 {
-                    0.0
-                } else if exponent < -60.0 {
-                    1.0
-                } else {
-                    1.0 / (1.0 + exponent.exp())
-                };
-                let q = (p * PROB_LEVELS as f64).round() as usize;
-                lut.push(q.min(PROB_LEVELS) as u32);
+                let p = boltzmann_prob_up(
+                    pix,
+                    n_up,
+                    degree,
+                    beta,
+                    params.coupling,
+                    params.field_strength,
+                );
+                let q = ((p * PROB_LEVELS as f64).round() as usize).min(PROB_LEVELS);
+                lut.push(q as u32);
             }
         }
     }
@@ -61,6 +61,7 @@ pub struct GpuIsingEngine {
     out_width: usize,
     max_batch: usize,
     chunks: usize,
+    uniform_stride: usize,
     params: IsingParams,
     uniform_buf: wgpu::Buffer,
     frames_buf: wgpu::Buffer,
@@ -108,17 +109,21 @@ impl GpuIsingEngine {
         }))
         .map_err(|e| format!("failed to open GPU device '{}': {e}", info.name))?;
 
-        let chunks = params.ensembles.div_ceil(32);
+        let chunks = params.ensembles.div_ceil(ENSEMBLES_PER_WORD);
         let pixels = width * height;
         let out_width = if params.side_by_side { width * 2 } else { width };
-        let spins_per_frame_bytes = chunks * pixels * 4;
+        let spins_per_frame_bytes = chunks * pixels * std::mem::size_of::<u32>();
 
-        let max_binding = adapter_limits.max_storage_buffer_binding_size as usize;
+        let min_align = (adapter_limits.min_uniform_buffer_offset_alignment as usize).max(1);
+        let uniform_stride = std::mem::size_of::<Uniforms>().div_ceil(min_align) * min_align;
+
+        let max_binding = (adapter_limits.max_storage_buffer_binding_size as usize)
+            .min(adapter_limits.max_buffer_size as usize);
         let max_fit = (max_binding / spins_per_frame_bytes).max(1);
         let max_batch = requested_batch.min(max_fit).max(1);
 
         let total_steps = 1 + 2 * params.sweeps + 1;
-        let uniform_size = (total_steps * UNIFORM_STRIDE) as u64;
+        let uniform_size = (total_steps * uniform_stride) as u64;
         let frames_size = ((max_batch * pixels).div_ceil(4) * 4) as u64;
         let lut_data = build_q_lut(params);
         let lut_size = (lut_data.len() * 4) as u64;
@@ -287,6 +292,7 @@ impl GpuIsingEngine {
             out_width,
             max_batch,
             chunks,
+            uniform_stride,
             params: *params,
             uniform_buf,
             frames_buf,
@@ -296,7 +302,7 @@ impl GpuIsingEngine {
             init_pipeline,
             step_pipeline,
             reduce_pipeline,
-            uniform_staging: vec![0u8; total_steps * UNIFORM_STRIDE],
+            uniform_staging: vec![0u8; total_steps * uniform_stride],
             packed_frames_staging: vec![0u8; frames_size as usize],
         })
     }
@@ -330,6 +336,7 @@ impl GpuIsingEngine {
         self.queue
             .write_buffer(&self.frames_buf, 0, &self.packed_frames_staging[..padded_in]);
 
+        let uniform_stride = self.uniform_stride;
         let base_seed = (self.params.seed as u32) ^ ((self.params.seed >> 32) as u32);
         let mut write_uniform = |slot: usize, parity: u32, step_seed: u32| {
             let u = Uniforms {
@@ -346,7 +353,7 @@ impl GpuIsingEngine {
                 _pad0: 0,
                 _pad1: 0,
             };
-            let off = slot * UNIFORM_STRIDE;
+            let off = slot * uniform_stride;
             let bytes = bytemuck::bytes_of(&u);
             self.uniform_staging[off..off + bytes.len()].copy_from_slice(bytes);
         };
@@ -363,7 +370,7 @@ impl GpuIsingEngine {
             }
         }
         write_uniform(slot, 0, base_seed);
-        let used_uniform_bytes = (slot + 1) * UNIFORM_STRIDE;
+        let used_uniform_bytes = (slot + 1) * uniform_stride;
         self.queue
             .write_buffer(&self.uniform_buf, 0, &self.uniform_staging[..used_uniform_bytes]);
 
@@ -382,15 +389,15 @@ impl GpuIsingEngine {
             pass.set_pipeline(&self.init_pipeline);
             pass.set_bind_group(0, &self.bind_group, &[0]);
             pass.dispatch_workgroups(
-                (in_frame_bytes as u32).div_ceil(256),
+                (in_frame_bytes as u32).div_ceil(INIT_WORKGROUP_SIZE),
                 self.chunks as u32,
                 batch_frames as u32,
             );
         }
 
         // Pass 1..2*sweeps: checkerboard Glauber sweeps
-        let half_w_groups = (self.width as u32).div_ceil(2).div_ceil(16);
-        let h_groups = (self.height as u32).div_ceil(16);
+        let half_w_groups = (self.width as u32).div_ceil(2).div_ceil(GRID_WORKGROUP_SIZE);
+        let h_groups = (self.height as u32).div_ceil(GRID_WORKGROUP_SIZE);
         let z_groups = (batch_frames * self.chunks) as u32;
 
         for s in 1..slot {
@@ -399,7 +406,7 @@ impl GpuIsingEngine {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.step_pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[(s * UNIFORM_STRIDE) as u32]);
+            pass.set_bind_group(0, &self.bind_group, &[(s * uniform_stride) as u32]);
             pass.dispatch_workgroups(half_w_groups, h_groups, z_groups);
         }
 
@@ -410,10 +417,10 @@ impl GpuIsingEngine {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.reduce_pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[(slot * UNIFORM_STRIDE) as u32]);
+            pass.set_bind_group(0, &self.bind_group, &[(slot * uniform_stride) as u32]);
             pass.dispatch_workgroups(
-                (self.width as u32).div_ceil(16),
-                (self.height as u32).div_ceil(16),
+                (self.width as u32).div_ceil(GRID_WORKGROUP_SIZE),
+                (self.height as u32).div_ceil(GRID_WORKGROUP_SIZE),
                 batch_frames as u32,
             );
         }
