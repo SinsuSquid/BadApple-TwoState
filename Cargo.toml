@@ -1,0 +1,18 @@
+[package]
+name = "badapple-twostate"
+version = "0.1.0"
+edition = "2024"
+description = "Bad Apple!! rendered via a coupled 2D Ising Boltzmann lattice averaged over 1,000 ensembles per frame"
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"] }
+indicatif = "0.17"
+pollster = "1.0"
+rayon = "1.10"
+wgpu = "30.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
